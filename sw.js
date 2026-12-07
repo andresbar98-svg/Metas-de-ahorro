@@ -1,71 +1,63 @@
-/* Service Worker · Control Ceba Cerdos
-   Súbelo a GitHub en la MISMA carpeta que index.html (con el nombre exacto: sw.js).
-   - Guarda la app y sus librerías para abrir y trabajar SIN señal.
-   - Los datos (Firebase) se guardan en el teléfono y se sincronizan solos al volver la señal.
-   - index.html registra este archivo como "sw.js?v=N": para forzar actualización en todos los teléfonos,
-     sube el número SW_VERSION en index.html (o cambia VERSION aquí). */
-
-const VERSION = new URL(self.location.href).searchParams.get("v") || "2";
-const CACHE = "cerdos-v" + VERSION;
-
-/* Archivos propios (obligatorios) */
-const APP = ["./", "./index.html"];
-
-/* Librerías externas que usa la app (se guardan si hay señal; si alguna falla no se bloquea la instalación) */
-const EXTRAS = [
-  "https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js",
-  "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js",
-  "https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js",
-  "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js",
-  "https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&display=swap"
-];
+/* Service worker – Mis metas de ahorro (funciona sin internet) */
+const VERSION = "metas-ahorro-sw-v1";
+const CORE = ["./", "./index.html"];
 
 self.addEventListener("install", e => {
-  e.waitUntil((async () => {
-    const c = await caches.open(CACHE);
-    await c.addAll(APP.map(u => new Request(u, { cache: "reload" })));
-    await Promise.all(EXTRAS.map(u =>
-      fetch(new Request(u, { mode: "no-cors" })).then(r => c.put(u, r)).catch(() => {})
-    ));
-    await self.skipWaiting();
-  })());
+  e.waitUntil(
+    caches.open(VERSION)
+      .then(c => c.addAll(CORE))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener("activate", e => {
-  e.waitUntil((async () => {
-    const claves = await caches.keys();
-    await Promise.all(claves.filter(k => k.startsWith("cerdos-") && k !== CACHE).map(k => caches.delete(k)));
-    await self.clients.claim();
-  })());
+  e.waitUntil(
+    caches.keys()
+      .then(keys => Promise.all(keys.filter(k => k !== VERSION).map(k => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
 });
 
-/* Con señal: baja la versión nueva. Sin señal (o muy lenta): usa la guardada. */
-async function redPrimero(req, esperaMs) {
-  const c = await caches.open(CACHE);
-  try {
-    const r = await Promise.race([
-      fetch(req),
-      new Promise((_, no) => setTimeout(() => no(new Error("lento")), esperaMs))
-    ]);
-    if (r && r.ok) c.put(req, r.clone());
-    return r;
-  } catch (err) {
-    const g = await c.match(req, { ignoreSearch: true });
-    if (g) return g;
-    if (req.mode === "navigate") {
-      const idx = await c.match("./index.html") || await c.match("./");
-      if (idx) return idx;
-    }
-    return Response.error();
-  }
+// Red primero (para ver siempre la última versión) y, si no hay internet
+// o tarda más de 3 s, responde con lo guardado.
+function networkFirst(req, fallbackUrl) {
+  return new Promise(resolve => {
+    let done = false;
+    const fromCache = () =>
+      caches.match(req).then(r => r || (fallbackUrl ? caches.match(fallbackUrl) : null));
+    const timer = setTimeout(() => {
+      fromCache().then(r => { if (r && !done) { done = true; resolve(r); } });
+    }, 3000);
+    fetch(req)
+      .then(res => {
+        clearTimeout(timer);
+        if (res && (res.ok || res.type === "opaque")) {
+          const copy = res.clone();
+          caches.open(VERSION).then(c => c.put(req, copy)).catch(() => {});
+        }
+        if (!done) { done = true; resolve(res); }
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        fromCache().then(r => {
+          if (!done) { done = true; resolve(r || new Response("Sin conexión", { status: 503 })); }
+        });
+      });
+  });
 }
 
-/* Librerías y fuentes: usa lo guardado al instante y lo actualiza por detrás */
-async function guardadoPrimero(req) {
-  const c = await caches.open(CACHE);
-  const g = await c.match(req);
-  const red = fetch(req).then(r => { if (r && (r.ok || r.type === "opaque")) c.put(req, r.clone()); return r; }).catch(() => null);
-  return g || (await red) || Response.error();
+// Caché primero para las librerías de Firebase (no cambian: versión fija).
+function cacheFirst(req) {
+  return caches.match(req).then(hit => {
+    if (hit) return hit;
+    return fetch(req).then(res => {
+      if (res && (res.ok || res.type === "opaque")) {
+        const copy = res.clone();
+        caches.open(VERSION).then(c => c.put(req, copy)).catch(() => {});
+      }
+      return res;
+    });
+  });
 }
 
 self.addEventListener("fetch", e => {
@@ -73,18 +65,16 @@ self.addEventListener("fetch", e => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
 
-  /* Firestore y autenticación: los maneja el SDK de Firebase (persistencia local); no se interceptan */
-  if (/(^|\.)googleapis\.com$/.test(url.hostname) && !/^fonts\./.test(url.hostname)) return;
-  if (url.hostname.endsWith("firebaseio.com") || url.hostname.endsWith("firebaseapp.com")) return;
-
-  /* Páginas y archivos de la propia app */
-  if (url.origin === self.location.origin) {
-    e.respondWith(redPrimero(req, 4000));
+  // Firebase SDK (gstatic): se guarda la primera vez que hay internet.
+  if (url.hostname === "www.gstatic.com" && url.pathname.startsWith("/firebasejs/")) {
+    e.respondWith(cacheFirst(req));
     return;
   }
 
-  /* Librerías y fuentes externas */
-  if (/gstatic\.com|cdnjs\.cloudflare\.com|fonts\.googleapis\.com/.test(url.hostname)) {
-    e.respondWith(guardadoPrimero(req));
+  // Lo demás que sea de esta misma página.
+  if (url.origin === self.location.origin) {
+    e.respondWith(networkFirst(req, req.mode === "navigate" ? "./index.html" : null));
   }
+  // Firestore/Analytics (otros dominios) pasan directo: Firestore ya guarda
+  // los cambios en local y los sube cuando vuelve la conexión.
 });
